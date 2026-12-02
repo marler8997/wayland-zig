@@ -292,6 +292,71 @@ fn generate(w: *std.Io.Writer, interfaces: []const Interface) error{WriteFailed}
     );
 
     try w.writeAll(
+        \\/// The root module sets them with `pub const wl_options: wl.Options = .{ ... };`.
+        \\pub const Options = struct {
+        \\    /// Writes requests straight to the writer, so one bigger than the writer's
+        \\    /// buffer is written a part at a time instead of panicking. Then any
+        \\    /// request can go out in parts, and nothing else may write to the socket
+        \\    /// between them.
+        \\    allow_partial_writes: bool = false,
+        \\};
+        \\const options: Options = if (@hasDecl(root, "wl_options")) root.wl_options else .{};
+        \\
+        \\/// Returns a fixed writer over the request's place in the writer's buffer,
+        \\/// so it goes out in one drain, or with Options.allow_partial_writes the
+        \\/// writer itself.
+        \\fn beginRequest(writer: *std.Io.Writer, fixed: *std.Io.Writer, size: u16) error{WriteFailed}!*std.Io.Writer {
+        \\    if (options.allow_partial_writes) return writer;
+        \\    if (size > writer.buffer.len) std.debug.panic(
+        \\        "wayland request of {d} bytes doesn't fit in the writer's {d}-byte " ++
+        \\            "buffer, see wl.Options.allow_partial_writes",
+        \\        .{ size, writer.buffer.len },
+        \\    );
+        \\    fixed.* = .{
+        \\        .vtable = &.{ .drain = requestOverflow },
+        \\        .buffer = try writer.writableSlice(size),
+        \\    };
+        \\    return fixed;
+        \\}
+        \\
+        \\/// Only a request bigger than its size gets here, a bug in the scanner. A
+        \\/// fixed writer would return WriteFailed, as if the socket had failed.
+        \\fn requestOverflow(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        \\    _ = w;
+        \\    _ = data;
+        \\    _ = splat;
+        \\    unreachable;
+        \\}
+        \\
+        \\fn endRequest(msg: *const std.Io.Writer, fixed: *const std.Io.Writer) void {
+        \\    if (msg == fixed) std.debug.assert(fixed.end == fixed.buffer.len);
+        \\}
+        \\
+        \\/// null is the null string, which has no bytes
+        \\fn writeString(msg: *std.Io.Writer, maybe_s: ?[]const u8) error{WriteFailed}!void {
+        \\    const s = maybe_s orelse return msg.writeInt(u32, 0, native_endian);
+        \\    try msg.writeInt(u32, @intCast(s.len + 1), native_endian);
+        \\    try msg.writeAll(s);
+        \\    // its 0 and the padding
+        \\    try msg.splatByteAll(0, std.mem.alignForward(usize, s.len + 1, 4) - s.len);
+        \\}
+        \\
+        \\fn writeArray(msg: *std.Io.Writer, a: []const u8) error{WriteFailed}!void {
+        \\    try msg.writeInt(u32, @intCast(a.len), native_endian);
+        \\    try msg.writeAll(a);
+        \\    try msg.splatByteAll(0, std.mem.alignForward(usize, a.len, 4) - a.len);
+        \\}
+        \\
+        \\fn stringSize(maybe_s: ?[]const u8) u16 {
+        \\    const s = maybe_s orelse return 4;
+        \\    return @intCast(4 + std.mem.alignForward(usize, s.len + 1, 4));
+        \\}
+        \\
+        \\fn arraySize(a: []const u8) u16 {
+        \\    return @intCast(4 + std.mem.alignForward(usize, a.len, 4));
+        \\}
+        \\
+        \\const root = @import("root");
         \\pub const std = @import("std");
         \\pub const native_endian = @import("builtin").cpu.arch.endian();
         \\
@@ -418,13 +483,6 @@ fn hasFdArg(msg: Message) bool {
     return false;
 }
 
-fn hasUntypedNewId(msg: Message) bool {
-    for (msg.args) |arg| {
-        if (arg.arg_type == .new_id and arg.interface == null) return true;
-    }
-    return false;
-}
-
 /// Write an arg's parameter name. For object/new_id types, appends "_id" if
 /// the XML name doesn't already end with "_id", to avoid shadowing top-level types.
 /// Also appends "_arg" if the name collides with a declaration in the same struct.
@@ -457,43 +515,43 @@ fn generateRequest(w: *std.Io.Writer, iface_name: []const u8, req: Message, opco
         return;
     }
 
-    if (hasUntypedNewId(req)) {
-        try generateUntypedNewIdRequest(w, iface_name, req, opcode, iface, all_interfaces);
-        try emitParams(w, req, iface, all_interfaces);
-        return;
-    }
-
-    var has_dynamic = false;
-    for (req.args) |arg| {
-        if (arg.arg_type == .string or arg.arg_type == .array) {
-            has_dynamic = true;
-            break;
-        }
-    }
-
-    // Doc comment
     try emitDocComment(w, req.description, "    ");
     if (req.is_destructor) {
         if (req.description != null) try w.writeAll("    ///\n");
         try w.writeAll("    /// This request is a destructor, the object id is invalid after sending it.\n");
     }
-
-    // Signature
     try w.print("    pub fn {f}(writer: *std.Io.Writer, {f}_id: object", .{ fmtId(req.name), fmtId(iface_name) });
     for (req.args) |arg| {
-        try w.writeAll(", ");
-        try writeArgParam(w, arg, iface.enums);
-        try w.writeAll(": ");
-        try writeArgType(w, arg, iface, all_interfaces);
+        if (arg.arg_type == .new_id and arg.interface == null) {
+            try w.writeAll(", interface: []const u8, version: u32, id: object");
+        } else {
+            try w.writeAll(", ");
+            try writeArgParam(w, arg, iface.enums);
+            try w.writeAll(": ");
+            try writeArgType(w, arg, iface, all_interfaces);
+        }
     }
     try w.writeAll(") error{WriteFailed}!void {\n");
 
-    if (has_dynamic) {
-        try emitDynamicBody(w, iface_name, req, opcode, iface, all_interfaces);
-    } else {
-        try emitStaticBody(w, iface_name, req, opcode, iface, all_interfaces);
+    var fixed_size: u32 = 8;
+    for (req.args) |arg| fixed_size += argFixedSize(arg);
+    try w.print("        const msg_len: u16 = {}", .{fixed_size});
+    for (req.args) |arg| {
+        if (arg.arg_type == .new_id and arg.interface == null) {
+            try w.writeAll(" + stringSize(interface)");
+        } else if (arg.arg_type == .string or arg.arg_type == .array) {
+            try w.print(" + {s}Size(", .{@tagName(arg.arg_type)});
+            try writeArgParam(w, arg, iface.enums);
+            try w.writeAll(")");
+        }
     }
-
+    try w.writeAll(";\n");
+    try w.writeAll("        var fixed: std.Io.Writer = undefined;\n");
+    try w.writeAll("        const msg = try beginRequest(writer, &fixed, msg_len);\n");
+    try w.print("        try msg.writeInt(u32, @backingInt({f}_id), native_endian);\n", .{fmtId(iface_name)});
+    try w.print("        try msg.writeInt(u32, @bitCast(SizeOpcode{{ .size = msg_len, .opcode = {} }}), native_endian);\n", .{opcode});
+    for (req.args) |arg| try emitSerialize(w, arg, iface, all_interfaces);
+    try w.writeAll("        endRequest(msg, &fixed);\n");
     try w.writeAll("    }\n");
     try emitParams(w, req, iface, all_interfaces);
 }
@@ -516,139 +574,6 @@ fn emitParams(w: *std.Io.Writer, req: Message, iface: Interface, all_interfaces:
     }
     if (!first) try w.writeAll(" ");
     try w.writeAll("};\n");
-}
-
-fn emitStaticBody(w: *std.Io.Writer, iface_name: []const u8, req: Message, opcode: u16, iface: Interface, all_interfaces: []const Interface) error{WriteFailed}!void {
-    var size: u32 = 8;
-    for (req.args) |arg| size += argFixedSize(arg);
-    try w.print("        const msg_len: u16 = {};\n", .{size});
-    try w.print("        try writer.writeInt(u32, @backingInt({f}_id), native_endian);\n", .{fmtId(iface_name)});
-    try w.print("        try writer.writeInt(u32, @bitCast(SizeOpcode{{ .size = msg_len, .opcode = {} }}), native_endian);\n", .{opcode});
-    for (req.args) |arg| try emitSerialize(w, arg, iface, all_interfaces);
-}
-
-fn emitDynamicBody(
-    w: *std.Io.Writer,
-    iface_name: []const u8,
-    req: Message,
-    opcode: u16,
-    iface: Interface,
-    all_interfaces: []const Interface,
-) error{WriteFailed}!void {
-    const enums = iface.enums;
-    // Compute variable lengths
-    for (req.args) |arg| {
-        if (arg.arg_type == .string and arg.allow_null) {
-            try w.writeAll("        const ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_len: u32 = if (");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll(") |s| @intCast(s.len + 1) else 0;\n        const ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_padded_len: u32 = if (");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll(" != null) std.mem.alignForward(u32, ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_len, 4) else 0;\n");
-        } else if (arg.arg_type == .string) {
-            try w.writeAll("        const ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_len: u32 = @intCast(");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll(".len + 1);\n        const ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_padded_len = std.mem.alignForward(u32, ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_len, 4);\n");
-        } else if (arg.arg_type == .array) {
-            try w.writeAll("        const ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_padded_len = std.mem.alignForward(u32, @as(u32, @intCast(");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll(".len)), 4);\n");
-        }
-    }
-
-    try w.writeAll("        const msg_len: u16 = 8");
-    for (req.args) |arg| {
-        if (arg.arg_type == .string or arg.arg_type == .array) {
-            try w.writeAll(" + 4 + @as(u16, @intCast(");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_padded_len))");
-        } else {
-            try w.print(" + {}", .{argFixedSize(arg)});
-        }
-    }
-    try w.writeAll(";\n");
-
-    if (std.mem.eql(u8, iface.name, "wl_display")) {
-        try w.writeAll("        try writer.writeInt(u32, @backingInt(object.display), native_endian);\n");
-    } else {
-        try w.print("        try writer.writeInt(u32, @backingInt({f}_id), native_endian);\n", .{fmtId(iface_name)});
-    }
-    try w.print("        try writer.writeInt(u32, @bitCast(SizeOpcode{{ .size = msg_len, .opcode = {} }}), native_endian);\n", .{opcode});
-
-    for (req.args) |arg| try emitSerialize(w, arg, iface, all_interfaces);
-}
-
-fn generateUntypedNewIdRequest(
-    w: *std.Io.Writer,
-    iface_name: []const u8,
-    req: Message,
-    opcode: u16,
-    iface: Interface,
-    all_interfaces: []const Interface,
-) error{WriteFailed}!void {
-    try emitDocComment(w, req.description, "    ");
-    try w.print("    pub fn {f}(writer: *std.Io.Writer, {f}_id: object", .{ fmtId(req.name), fmtId(iface_name) });
-    for (req.args) |arg| {
-        if (arg.arg_type == .new_id and arg.interface == null) {
-            try w.writeAll(", interface: []const u8, version: u32, id: object");
-        } else {
-            try w.writeAll(", ");
-            try writeArgParam(w, arg, iface.enums);
-            try w.writeAll(": ");
-            try writeArgType(w, arg, iface, all_interfaces);
-        }
-    }
-    try w.writeAll(") error{WriteFailed}!void {\n");
-
-    try w.writeAll(
-        \\        const str_len: u32 = @intCast(interface.len + 1);
-        \\        const padded_str_len = std.mem.alignForward(u32, str_len, 4);
-        \\
-    );
-
-    try w.writeAll("        const msg_len: u16 = 8");
-    for (req.args) |arg| {
-        if (arg.arg_type == .new_id and arg.interface == null) {
-            try w.writeAll(" + (4 + @as(u16, @intCast(padded_str_len))) + 4 + 4");
-        } else {
-            try w.print(" + {}", .{argFixedSize(arg)});
-        }
-    }
-    try w.writeAll(";\n");
-
-    try w.print("        try writer.writeInt(u32, @backingInt({f}_id), native_endian);\n", .{fmtId(iface_name)});
-    try w.print("        try writer.writeInt(u32, @bitCast(SizeOpcode{{ .size = msg_len, .opcode = {} }}), native_endian);\n", .{opcode});
-
-    for (req.args) |arg| {
-        if (arg.arg_type == .new_id and arg.interface == null) {
-            try w.writeAll(
-                \\        try writer.writeInt(u32, str_len, native_endian);
-                \\        try writer.writeAll(interface);
-                \\        const padding = padded_str_len - @as(u32, @intCast(interface.len));
-                \\        try writer.writeAll(("\x00\x00\x00\x00")[0..padding]);
-                \\        try writer.writeInt(u32, version, native_endian);
-                \\        try writer.writeInt(u32, @backingInt(id), native_endian);
-                \\
-            );
-        } else {
-            try emitSerialize(w, arg, iface, all_interfaces);
-        }
-    }
-
-    try w.writeAll("    }\n");
 }
 
 fn writeArgType(
@@ -705,7 +630,10 @@ fn isEnumBitfield(enum_ref: []const u8, current_iface: Interface, all_interfaces
 
 fn argFixedSize(arg: Arg) u32 {
     return switch (arg.arg_type) {
-        .int, .uint, .fixed, .object, .new_id => 4,
+        .int, .uint, .fixed, .object => 4,
+        // an untyped one also sends its version, and its interface's size is
+        // added on its own
+        .new_id => if (arg.interface == null) 8 else 4,
         .string, .array, .fd => 0,
     };
 }
@@ -717,99 +645,44 @@ fn emitSerialize(
     all_interfaces: []const Interface,
 ) error{WriteFailed}!void {
     const enums = iface.enums;
+    const is_enum = if (arg.enum_name) |enum_ref|
+        !isEnumBitfield(enum_ref, iface, all_interfaces)
+    else
+        false;
     switch (arg.arg_type) {
-        .int => {
-            try w.writeAll("        try writer.writeInt(i32, ");
-            if (arg.enum_name) |enum_ref| {
-                if (!isEnumBitfield(enum_ref, iface, all_interfaces)) {
-                    try w.writeAll("@bitCast(@backingInt(");
-                    try writeArgParam(w, arg, enums);
-                    try w.writeAll("))");
-                } else {
-                    try writeArgParam(w, arg, enums);
-                }
-            } else {
-                try writeArgParam(w, arg, enums);
-            }
-            try w.writeAll(", native_endian);\n");
+        .int, .uint => {
+            const conversion = if (is_enum) "@backingInt(" else if (arg.arg_type == .int) "@bitCast(" else "";
+            try w.print("        try msg.writeInt(u32, {s}", .{conversion});
+            try writeArgParam(w, arg, enums);
+            try w.writeAll(if (conversion.len == 0) ", native_endian);\n" else "), native_endian);\n");
         },
         .fixed => {
-            try w.writeAll("        try writer.writeInt(i32, ");
+            try w.writeAll("        try msg.writeInt(u32, @bitCast(");
             try writeArgParam(w, arg, enums);
-            try w.writeAll(".raw, native_endian);\n");
-        },
-        .uint => {
-            try w.writeAll("        try writer.writeInt(u32, ");
-            if (arg.enum_name) |enum_ref| {
-                if (!isEnumBitfield(enum_ref, iface, all_interfaces)) {
-                    try w.writeAll("@backingInt(");
-                    try writeArgParam(w, arg, enums);
-                    try w.writeAll(")");
-                } else {
-                    try writeArgParam(w, arg, enums);
-                }
-            } else {
-                try writeArgParam(w, arg, enums);
-            }
-            try w.writeAll(", native_endian);\n");
+            try w.writeAll(".raw), native_endian);\n");
         },
         .object => {
-            try w.writeAll("        try writer.writeInt(u32, @backingInt(");
+            try w.writeAll("        try msg.writeInt(u32, @backingInt(");
             try writeArgParam(w, arg, enums);
             if (arg.allow_null) try w.writeAll(" orelse .null");
             try w.writeAll("), native_endian);\n");
         },
-        .new_id => {
-            try w.writeAll("        try writer.writeInt(u32, @backingInt(");
+        .new_id => if (arg.interface == null) {
+            try w.writeAll(
+                \\        try writeString(msg, interface);
+                \\        try msg.writeInt(u32, version, native_endian);
+                \\        try msg.writeInt(u32, @backingInt(id), native_endian);
+                \\
+            );
+        } else {
+            try w.writeAll("        try msg.writeInt(u32, @backingInt(");
             try writeArgParam(w, arg, enums);
             try w.writeAll("), native_endian);\n");
         },
-        .string => {
-            try w.writeAll("        try writer.writeInt(u32, ");
+        .string, .array => {
+            try w.writeAll(if (arg.arg_type == .string) "        try writeString(msg, " else "        try writeArray(msg, ");
             try writeArgParam(w, arg, enums);
-            try w.writeAll("_len, native_endian);\n");
-            if (arg.allow_null) {
-                try w.writeAll("        if (");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll(") |s| {\n");
-                try w.writeAll("            try writer.writeAll(s);\n            const ");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll("_padding = ");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll("_padded_len - @as(u32, @intCast(s.len));\n");
-                try w.writeAll("            try writer.writeAll((\"\\x00\\x00\\x00\\x00\")[0..");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll("_padding]);\n        }\n");
-            } else {
-                try w.writeAll("        try writer.writeAll(");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll(");\n        const ");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll("_padding = ");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll("_padded_len - @as(u32, @intCast(");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll(".len));\n        try writer.writeAll((\"\\x00\\x00\\x00\\x00\")[0..");
-                try writeArgParam(w, arg, enums);
-                try w.writeAll("_padding]);\n");
-            }
-        },
-        .array => {
-            try w.writeAll("        try writer.writeInt(u32, @intCast(");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll(".len), native_endian);\n        try writer.writeAll(");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll(");\n        const ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_padding = ");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_padded_len - @as(u32, @intCast(");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll(".len));\n        if (");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_padding > 0) try writer.writeAll((\"\\x00\\x00\\x00\\x00\")[0..");
-            try writeArgParam(w, arg, enums);
-            try w.writeAll("_padding]);\n");
+            try w.writeAll(");\n");
         },
         .fd => {},
     }

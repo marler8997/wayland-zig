@@ -1,3 +1,14 @@
+//! Requests are written to a *std.Io.Writer. By default, wayland-zig guarantees
+//! that a message never spans multiple writes. This makes it safe for multiple
+//! threads/processes, each with its own writer, to write to the same wayland
+//! socket, but requires that the application guarantee it never writes a message
+//! larger than the writer buffer. The guarantee and the message/buffer size
+//! restriction can be disabled in the root module via:
+//!
+//!    pub const wl_options: wl.Options = .{
+//!       .allow_partial_writes = true,
+//!    };
+
 pub const IdMap = @import("IdMap.zig");
 
 /// An incrementing pool of ids with with recycle stack. Reuses IDs from the recycle stack when
@@ -360,6 +371,7 @@ pub fn readHeader(reader: *std.Io.Reader) error{ ReadFailed, EndOfStream }!struc
     return .{ sender, second.opcode, second.size };
 }
 
+pub const Options = generated.Options;
 pub const Interface = generated.Interface;
 pub const SizeOpcode = generated.SizeOpcode;
 pub const object = generated.object;
@@ -446,7 +458,7 @@ pub const linux_buffer_params = struct {
         modifier_hi: u32,
         modifier_lo: u32,
     ) !void {
-        var request: [32]u8 = undefined;
+        var request: [28]u8 = undefined;
         std.mem.writeInt(u32, request[0..4], @backingInt(params_id), native_endian);
         std.mem.writeInt(u32, request[4..8], @bitCast(SizeOpcode{ .size = request.len, .opcode = 1 }), native_endian);
         std.mem.writeInt(u32, request[8..12], plane_idx, native_endian);
@@ -454,7 +466,6 @@ pub const linux_buffer_params = struct {
         std.mem.writeInt(u32, request[16..20], stride, native_endian);
         std.mem.writeInt(u32, request[20..24], modifier_hi, native_endian);
         std.mem.writeInt(u32, request[24..28], modifier_lo, native_endian);
-        std.mem.writeInt(u32, request[28..32], 0, native_endian);
         try writeWithFd(io, stream, &request, fd);
     }
 };
@@ -479,6 +490,55 @@ pub fn Pad(align_to: comptime_int) type {
 }
 fn padLen(comptime align_to: comptime_int, len: Pad(align_to)) Pad(align_to) {
     return (0 -% len) & (align_to - 1);
+}
+
+test "requests never span a drain" {
+    // Every drain sees whole messages, so a socket shared between processes
+    // never gets part of one in a send.
+    const Check = struct {
+        writer: std.Io.Writer,
+        drains: usize = 0,
+        split: bool = false,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const c: *@This() = @alignCast(@fieldParentPtr("writer", w));
+            // bytes that didn't fit in the buffer, from a write that wasn't a
+            // whole message
+            var size_past_buffer = data[data.len - 1].len * splat;
+            for (data[0 .. data.len - 1]) |d| size_past_buffer += d.len;
+            if (size_past_buffer > 0) c.split = true;
+            var rest = w.buffered();
+            while (rest.len > 0) {
+                const size = if (rest.len < 8) 0 else std.mem.readInt(u32, rest[4..8], native_endian) >> 16;
+                if (size < 8 or size > rest.len) {
+                    c.split = true;
+                    break;
+                }
+                rest = rest[size..];
+            }
+            w.end = 0;
+            c.drains += 1;
+            return size_past_buffer;
+        }
+    };
+    var write_buffer: [256]u8 = undefined;
+    var check: Check = .{ .writer = .{ .vtable = &.{ .drain = Check.drain }, .buffer = &write_buffer } };
+    const w = &check.writer;
+    var prng = std.Random.DefaultPrng.init(0);
+    const random = prng.random();
+    // the largest string a message that fits the buffer holds
+    var title: [write_buffer.len - 13]u8 = @splat('x');
+    const toplevel: object = @fromBackingInt(3);
+    const surface_id: object = @fromBackingInt(4);
+    for (0..5000) |_| switch (random.uintLessThan(u32, 3)) {
+        0 => try xdg_toplevel.set_title(w, toplevel, title[0..random.uintAtMost(usize, title.len)]),
+        1 => try surface.damage_buffer(w, surface_id, 1, 2, 3, 4),
+        2 => try surface.commit(w, surface_id),
+        else => unreachable,
+    };
+    try w.flush();
+    try std.testing.expect(!check.split);
+    try std.testing.expect(check.drains > 100);
 }
 
 test "getSockaddr absolute WAYLAND_DISPLAY" {
