@@ -410,6 +410,8 @@ pub const xdg_toplevel = generated.xdg_toplevel;
 pub const xdg_popup = generated.xdg_popup;
 pub const viewporter = generated.viewporter;
 pub const viewport = generated.viewport;
+pub const presentation = generated.presentation;
+pub const presentation_feedback = generated.presentation_feedback;
 pub const layer_shell = generated.layer_shell;
 pub const layer_surface = generated.layer_surface;
 
