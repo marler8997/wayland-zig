@@ -472,6 +472,30 @@ pub const linux_buffer_params = struct {
     }
 };
 
+pub const linux_drm_syncobj_manager = struct {
+    pub const name = generated.linux_drm_syncobj_manager.name;
+    pub const @"error" = generated.linux_drm_syncobj_manager.@"error";
+    pub const destroy = generated.linux_drm_syncobj_manager.destroy;
+    pub const get_surface = generated.linux_drm_syncobj_manager.get_surface;
+
+    /// Import a DRM syncobj timeline. The fd is sent via SCM_RIGHTS using sendmsg.
+    pub fn import_timeline(
+        io: std.Io,
+        stream: std.Io.net.Stream,
+        manager_id: object,
+        timeline_id: object,
+        fd: posix.fd_t,
+    ) !void {
+        var request: [12]u8 = undefined;
+        std.mem.writeInt(u32, request[0..4], @backingInt(manager_id), native_endian);
+        std.mem.writeInt(u32, request[4..8], @bitCast(SizeOpcode{ .size = request.len, .opcode = 2 }), native_endian);
+        std.mem.writeInt(u32, request[8..12], @backingInt(timeline_id), native_endian);
+        try writeWithFd(io, stream, &request, fd);
+    }
+};
+pub const linux_drm_syncobj_timeline = generated.linux_drm_syncobj_timeline;
+pub const linux_drm_syncobj_surface = generated.linux_drm_syncobj_surface;
+
 pub fn Cmsg(comptime T: type) type {
     const padding_size: usize = padLen(@sizeOf(c_ulong), @truncate(@sizeOf(T)));
     return extern struct {

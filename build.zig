@@ -27,6 +27,7 @@ pub fn build(b: *std.Build) void {
         run.addFileArg(wayland_protocols_dep.path("stable/linux-dmabuf/linux-dmabuf-v1.xml"));
         run.addFileArg(wayland_protocols_dep.path("stable/viewporter/viewporter.xml"));
         run.addFileArg(wayland_protocols_dep.path("stable/presentation-time/presentation-time.xml"));
+        run.addFileArg(wayland_protocols_dep.path("staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml"));
         run.addFileArg(wlr_protocols_dep.path("unstable/wlr-layer-shell-unstable-v1.xml"));
         run.addArg("-o");
         const generated_file = run.addOutputFileArg("generated_wl.zig");
